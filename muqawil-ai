@@ -1,0 +1,1393 @@
+# ============================================================
+#  Muqawil AI — نسخة نهائية موحدة في ملف واحد
+#  التشغيل: pip install -r requirements.txt && python app.py
+# ============================================================
+import os, re, json, uuid, secrets, sqlite3
+from io import BytesIO
+from datetime import datetime, timedelta
+
+from flask import (Flask, render_template_string, request, jsonify,
+                   send_file, redirect, url_for, flash, abort)
+from flask_login import (LoginManager, UserMixin, login_user, logout_user,
+                         login_required, current_user)
+from werkzeug.security import generate_password_hash, check_password_hash
+
+# ---------- قاعدة البيانات ----------
+DB = "muqawil.db"
+
+def db_conn():
+    c = sqlite3.connect(DB)
+    c.execute("PRAGMA foreign_keys = ON")
+    return c
+
+def db_init():
+    c = db_conn()
+    c.executescript("""
+    CREATE TABLE IF NOT EXISTS users (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        username TEXT UNIQUE NOT NULL,
+        password_hash TEXT NOT NULL,
+        created_at TEXT
+    );
+    CREATE TABLE IF NOT EXISTS projects (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER NOT NULL,
+        name TEXT NOT NULL,
+        area INTEGER NOT NULL,
+        overrides TEXT,
+        schedule TEXT,
+        cost TEXT,
+        plan_rooms TEXT,
+        template_id TEXT,
+        created_at TEXT,
+        FOREIGN KEY(user_id) REFERENCES users(id)
+    );
+    CREATE TABLE IF NOT EXISTS user_templates (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER NOT NULL,
+        name TEXT NOT NULL,
+        description TEXT,
+        area INTEGER NOT NULL,
+        multipliers TEXT,
+        level TEXT,
+        icon TEXT,
+        notes TEXT,
+        source_project_id INTEGER,
+        created_at TEXT,
+        FOREIGN KEY(user_id) REFERENCES users(id)
+    );
+    CREATE TABLE IF NOT EXISTS shares (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        token TEXT UNIQUE NOT NULL,
+        project_id INTEGER NOT NULL,
+        user_id INTEGER NOT NULL,
+        views INTEGER DEFAULT 0,
+        expires_at TEXT,
+        created_at TEXT,
+        FOREIGN KEY(project_id) REFERENCES projects(id),
+        FOREIGN KEY(user_id) REFERENCES users(id)
+    );
+    CREATE TABLE IF NOT EXISTS comments (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        share_token TEXT NOT NULL,
+        project_id INTEGER NOT NULL,
+        user_id INTEGER NOT NULL,
+        item_id TEXT,
+        author_name TEXT,
+        body TEXT NOT NULL,
+        is_read INTEGER DEFAULT 0,
+        created_at TEXT,
+        FOREIGN KEY(project_id) REFERENCES projects(id),
+        FOREIGN KEY(user_id) REFERENCES users(id)
+    );
+    """)
+    c.commit()
+    c.close()
+
+# ---------- المستخدمون ----------
+def user_create(username, password):
+    c = db_conn()
+    try:
+        cur = c.execute(
+            "INSERT INTO users (username, password_hash, created_at) VALUES (?,?,?)",
+            (username, generate_password_hash(password), datetime.now().isoformat()))
+        c.commit()
+        return cur.lastrowid
+    except sqlite3.IntegrityError:
+        return None
+    finally:
+        c.close()
+
+def user_verify(username, password):
+    c = db_conn()
+    row = c.execute("SELECT id, username, password_hash FROM users WHERE username=?",
+                    (username,)).fetchone()
+    c.close()
+    if row and check_password_hash(row[2], password):
+        return {"id": row[0], "username": row[1]}
+    return None
+
+def user_get(uid):
+    c = db_conn()
+    row = c.execute("SELECT id, username FROM users WHERE id=?", (uid,)).fetchone()
+    c.close()
+    return {"id": row[0], "username": row[1]} if row else None
+
+# ---------- المشاريع ----------
+def project_save(user_id, name, area, overrides, schedule, cost, plan_rooms, template_id=None):
+    c = db_conn()
+    cur = c.execute("""
+        INSERT INTO projects (user_id, name, area, overrides, schedule, cost,
+                              plan_rooms, template_id, created_at)
+        VALUES (?,?,?,?,?,?,?,?,?)
+    """, (user_id, name, area, json.dumps(overrides, ensure_ascii=False),
+          json.dumps(schedule, ensure_ascii=False),
+          json.dumps(cost, ensure_ascii=False),
+          json.dumps(plan_rooms, ensure_ascii=False),
+          template_id, datetime.now().isoformat()))
+    c.commit()
+    pid = cur.lastrowid
+    c.close()
+    return pid
+
+def project_list(user_id):
+    c = db_conn()
+    rows = c.execute(
+        "SELECT id, name, area, cost, created_at FROM projects WHERE user_id=? ORDER BY id DESC",
+        (user_id,)).fetchall()
+    c.close()
+    return [{"id": r[0], "name": r[1], "area": r[2],
+             "grand_total": json.loads(r[3])["grand_total"], "created_at": r[4]}
+            for r in rows]
+
+def project_get(pid, user_id):
+    c = db_conn()
+    row = c.execute("SELECT * FROM projects WHERE id=? AND user_id=?",
+                    (pid, user_id)).fetchone()
+    c.close()
+    if not row:
+        return None
+    return {"id": row[0], "user_id": row[1], "name": row[2], "area": row[3],
+            "overrides": json.loads(row[4] or "{}"),
+            "schedule": json.loads(row[5]),
+            "cost": json.loads(row[6]),
+            "plan_rooms": json.loads(row[7] or "[]"),
+            "template_id": row[8], "created_at": row[9]}
+
+def project_delete(pid, user_id):
+    c = db_conn()
+    c.execute("DELETE FROM comments WHERE project_id=? AND user_id=?", (pid, user_id))
+    c.execute("DELETE FROM shares WHERE project_id=? AND user_id=?", (pid, user_id))
+    c.execute("DELETE FROM projects WHERE id=? AND user_id=?", (pid, user_id))
+    c.commit()
+    c.close()
+
+
+# ============================================================
+#  المحركات الهندسية
+# ============================================================
+ITEMS = [
+    {"id":"demolition","name":"تكسير وإزالة","unit":"م²","price":60,"days_per_100m2":2,"deps":[],"phase":"تأسيس"},
+    {"id":"electrical_rough","name":"تأسيس كهرباء (مواسير وأسلاك)","unit":"نقطة","price":350,"days_per_100m2":4,"deps":["demolition"],"phase":"تأسيس"},
+    {"id":"plumbing_rough","name":"تأسيس سباكة وصرف","unit":"نقطة","price":450,"days_per_100m2":4,"deps":["demolition"],"phase":"تأسيس"},
+    {"id":"insulation","name":"عزل حمامات ومطابخ","unit":"م²","price":120,"days_per_100m2":1,"deps":["plumbing_rough"],"phase":"تأسيس"},
+    {"id":"plaster","name":"محارة وطرطشة","unit":"م²","price":95,"days_per_100m2":5,"deps":["electrical_rough","plumbing_rough","insulation"],"phase":"أساسي"},
+    {"id":"gypsum","name":"جبس بورد أسقف","unit":"م²","price":180,"days_per_100m2":3,"deps":["plaster"],"phase":"أساسي"},
+    {"id":"flooring","name":"تركيب أرضيات (بورسلين)","unit":"م²","price":220,"days_per_100m2":5,"deps":["plaster"],"phase":"أساسي"},
+    {"id":"painting","name":"دهانات","unit":"م²","price":75,"days_per_100m2":4,"deps":["gypsum","flooring"],"phase":"تشطيب"},
+    {"id":"doors","name":"تركيب أبواب","unit":"عدد","price":3500,"days_per_100m2":2,"deps":["painting"],"phase":"تشطيب"},
+    {"id":"kitchen","name":"تركيب مطبخ","unit":"متر طولي","price":4500,"days_per_100m2":2,"deps":["painting"],"phase":"تشطيب"},
+    {"id":"bathroom_fixtures","name":"تركيب أدوات صحية","unit":"عدد","price":2500,"days_per_100m2":1,"deps":["painting"],"phase":"تشطيب"},
+    {"id":"lighting","name":"تركيب إضاءة وثريات","unit":"نقطة","price":200,"days_per_100m2":1,"deps":["painting"],"phase":"تشطيب"},
+    {"id":"final_clean","name":"تنظيف نهائي وتسليم","unit":"م²","price":25,"days_per_100m2":1,"deps":["doors","kitchen","bathroom_fixtures","lighting"],"phase":"تسليم"},
+]
+
+DEFAULT_QTY = {
+    "demolition":100,"electrical_rough":40,"plumbing_rough":15,"insulation":20,
+    "plaster":300,"gypsum":60,"flooring":100,"painting":300,"doors":6,
+    "kitchen":4,"bathroom_fixtures":8,"lighting":40,"final_clean":100,
+}
+
+ALTERNATIVES = {
+    "flooring":[
+        {"name":"بورسلين 60×60","price":220,"days_factor":1.0,"note":"اقتصادي وعملي"},
+        {"name":"بورسلين 80×80","price":320,"days_factor":1.1,"note":"أفخم، فواصل أقل"},
+        {"name":"باركيه HDF","price":280,"days_factor":1.2,"note":"دافئ لكن يحتاج صيانة"},
+        {"name":"SPC (فينيل)","price":350,"days_factor":0.8,"note":"مقاوم للماء، تركيب سريع"},
+    ],
+    "painting":[
+        {"name":"دهان بلاستيك عادي","price":75,"days_factor":1.0,"note":"اقتصادي"},
+        {"name":"دهان أكريليك قابل للغسل","price":110,"days_factor":1.0,"note":"أفضل عمرًا"},
+        {"name":"دهان ديكوري (ترخيم)","price":200,"days_factor":1.5,"note":"فخم، يحتاج صنايعي ماهر"},
+    ],
+    "gypsum":[
+        {"name":"جبس بورد عادي","price":180,"days_factor":1.0,"note":"قياسي"},
+        {"name":"جبس بورد مقاوم للرطوبة","price":230,"days_factor":1.0,"note":"للمطابخ والحمامات"},
+        {"name":"جبس بورد مع إضاءة مخفية LED","price":280,"days_factor":1.3,"note":"تأثير بصري قوي"},
+    ],
+}
+
+TEMPLATES = [
+    {"id":"apt_100_econ","name":"شقة 100م — تشطيب اقتصادي","description":"شقة سكنية 100م، تشطيب بسيط عملي، مناسب للإيجار أو أول سكن.","area":100,"level":"اقتصادي","icon":"🏠","multipliers":{"flooring":1.0,"painting":1.0,"gypsum":0.5,"kitchen":0.7,"doors":0.8,"bathroom_fixtures":0.6,"lighting":0.7,"electrical_rough":0.8},"notes":"بورسلين 60×60، دهان بلاستيك عادي، جبس محدود."},
+    {"id":"apt_120_std","name":"شقة 120م — تشطيب متوسط","description":"شقة عائلية 120م بتشطيب متوازن، الأكثر طلبًا في السوق.","area":120,"level":"متوسط","icon":"🏡","multipliers":{"flooring":1.2,"painting":1.2,"gypsum":1.0,"kitchen":1.0,"doors":1.0,"bathroom_fixtures":1.0,"lighting":1.0,"electrical_rough":1.1},"notes":"بورسلين 80×80 في الصالة، جبس كامل، دهان أكريليك."},
+    {"id":"apt_150_premium","name":"شقة 150م — تشطيب فاخر","description":"شقة 150م بتشطيب راقٍ، مواد ممتازة وتفاصيل دقيقة.","area":150,"level":"فاخر","icon":"🏘️","multipliers":{"flooring":1.5,"painting":1.6,"gypsum":1.8,"kitchen":1.6,"doors":1.4,"bathroom_fixtures":1.5,"lighting":1.8,"electrical_rough":1.4},"notes":"رخام/بورسلين إسباني، جبس بديكورات وإضاءة مخفية."},
+    {"id":"villa_300","name":"فيلا 300م — تشطيب فاخر","description":"فيلا مستقلة 300م، تشطيب كامل مع حديقة ومدخل خاص.","area":300,"level":"فاخر","icon":"🏰","multipliers":{"flooring":1.6,"painting":1.7,"gypsum":2.0,"kitchen":2.2,"doors":1.8,"bathroom_fixtures":2.0,"lighting":2.2,"electrical_rough":1.8,"plumbing_rough":1.8,"insulation":1.5},"notes":"مواد مستوردة، إضاءة ذكية، تكييف مركزي."},
+    {"id":"office_80","name":"مكتب إداري 80م","description":"مكتب إداري 80م، تشطيب عملي سريع، مناسب للشركات الناشئة.","area":80,"level":"متوسط","icon":"🏢","multipliers":{"flooring":0.9,"painting":1.0,"gypsum":1.2,"kitchen":0.3,"doors":1.2,"bathroom_fixtures":0.4,"lighting":1.5,"electrical_rough":1.6,"insulation":0.5},"notes":"فينيل، جبس بإضاءة، نقاط كهرباء كثيرة."},
+    {"id":"clinic_60","name":"عيادة 60م","description":"عيادة طبية 60م، تشطيب صحي متوافق مع الاشتراطات.","area":60,"level":"متوسط","icon":"🏥","multipliers":{"flooring":1.1,"painting":1.3,"gypsum":0.8,"kitchen":0.3,"doors":1.0,"bathroom_fixtures":0.5,"lighting":1.3,"electrical_rough":1.4,"plumbing_rough":1.5,"insulation":1.8},"notes":"أرضيات مقاومة للبكتيريا، دهان قابل للغسل، عزل قوي."},
+    {"id":"shop_40","name":"محل تجاري 40م","description":"محل تجاري 40م، تشطيب سريع وعملي للافتتاح.","area":40,"level":"اقتصادي","icon":"🏪","multipliers":{"flooring":0.8,"painting":1.2,"gypsum":1.5,"kitchen":0.0,"doors":0.5,"bathroom_fixtures":0.3,"lighting":2.0,"electrical_rough":1.8,"plumbing_rough":0.3},"notes":"إضاءة مكثفة، واجهة جاذبة، جبس أسقف."},
+]
+
+# ---------- دوال المحركات ----------
+def get_quantities(area, multipliers=None):
+    multipliers = multipliers or {}
+    f = area / 100.0
+    return {iid: round(base * f * multipliers.get(iid, 1.0), 1)
+            for iid, base in DEFAULT_QTY.items()}
+
+def derive_multipliers(area, quantities):
+    f = area / 100.0
+    out = {}
+    for iid, base in DEFAULT_QTY.items():
+        if base <= 0:
+            continue
+        qty = quantities.get(iid, base * f)
+        out[iid] = round(qty / (base * f), 2)
+    return out
+
+def calc_cost(area, overrides=None, multipliers=None):
+    overrides = overrides or {}
+    base = get_quantities(area, multipliers)
+    rows, total = [], 0
+    for it in ITEMS:
+        iid = it["id"]
+        qty = overrides.get(iid, base[iid])
+        line = round(qty * it["price"], 2)
+        total += line
+        rows.append({"id": iid, "name": it["name"], "unit": it["unit"],
+                     "quantity": qty, "unit_price": it["price"],
+                     "total": line, "phase": it["phase"]})
+    return {"rows": rows, "grand_total": round(total, 2)}
+
+def build_schedule(area):
+    f = area / 100.0
+    by_id = {it["id"]: it for it in ITEMS}
+    dur = {it["id"]: max(1, round(it["days_per_100m2"] * f)) for it in ITEMS}
+    start = {it["id"]: 0 for it in ITEMS}
+    end = {it["id"]: 0 for it in ITEMS}
+    order, remaining = [], set(by_id.keys())
+    while remaining:
+        ready = [i for i in remaining if all(d in order for d in by_id[i]["deps"])]
+        if not ready:
+            raise ValueError("دورة في الاعتماديات")
+        for i in ready:
+            deps = by_id[i]["deps"]
+            start[i] = max([end[d] for d in deps], default=0)
+            end[i] = start[i] + dur[i]
+            order.append(i)
+            remaining.remove(i)
+    last = max(end, key=end.get)
+    path, cur = [by_id[last]["name"]], last
+    while by_id[cur]["deps"]:
+        prev = max(by_id[cur]["deps"], key=lambda d: end[d])
+        path.append(by_id[prev]["name"])
+        cur = prev
+    return {
+        "details": [{"id": i, "name": by_id[i]["name"], "phase": by_id[i]["phase"],
+                     "start_day": start[i], "end_day": end[i],
+                     "duration": dur[i],
+                     "deps": [by_id[d]["name"] for d in by_id[i]["deps"]]}
+                    for i in order],
+        "total_days": max(end.values()),
+        "critical_path": list(reversed(path)),
+    }
+
+def compare_whatif(area, multipliers=None):
+    q = get_quantities(area, multipliers)
+    out = {}
+    for iid, opts in ALTERNATIVES.items():
+        item = next(x for x in ITEMS if x["id"] == iid)
+        qty = q[iid]
+        results = []
+        for opt in opts:
+            total = round(qty * opt["price"], 2)
+            extra_days = round((opt["days_factor"] - 1) *
+                               (area / 100) * item["days_per_100m2"], 1)
+            results.append({"option": opt["name"], "unit_price": opt["price"],
+                            "quantity": qty, "total": total, "note": opt["note"],
+                            "extra_days": extra_days})
+        ref = results[0]["total"]
+        for r in results:
+            r["diff_vs_first"] = round(r["total"] - ref, 2)
+        out[iid] = {"item_name": item["name"], "options": results}
+    return out
+
+# ============================================================
+#  المشاركة والتعليقات
+# ============================================================
+def share_create(project_id, user_id, expires_days=None):
+    c = db_conn()
+    own = c.execute("SELECT id FROM projects WHERE id=? AND user_id=?",
+                    (project_id, user_id)).fetchone()
+    if not own:
+        c.close()
+        return None
+    ex = c.execute("""SELECT token, expires_at FROM shares
+                      WHERE project_id=? AND user_id=?
+                        AND (expires_at IS NULL OR expires_at > ?)
+                      ORDER BY id DESC LIMIT 1""",
+                   (project_id, user_id, datetime.now().isoformat())).fetchone()
+    if ex:
+        c.close()
+        return {"token": ex[0], "expires_at": ex[1], "reused": True}
+    token = secrets.token_urlsafe(24)
+    expires_at = (datetime.now() + timedelta(days=expires_days)).isoformat() if expires_days else None
+    c.execute("INSERT INTO shares (token, project_id, user_id, expires_at, created_at) VALUES (?,?,?,?,?)",
+              (token, project_id, user_id, expires_at, datetime.now().isoformat()))
+    c.commit()
+    c.close()
+    return {"token": token, "expires_at": expires_at, "reused": False}
+
+def share_get(token):
+    c = db_conn()
+    row = c.execute("""SELECT s.id, s.project_id, s.user_id, s.views, s.expires_at,
+                              p.name, p.area, p.schedule, p.cost, p.plan_rooms, p.created_at
+                       FROM shares s JOIN projects p ON p.id=s.project_id
+                       WHERE s.token=? AND (s.expires_at IS NULL OR s.expires_at>?)""",
+                    (token, datetime.now().isoformat())).fetchone()
+    if not row:
+        c.close()
+        return None
+    c.execute("UPDATE shares SET views=views+1 WHERE id=?", (row[0],))
+    c.commit()
+    c.close()
+    return {"views": row[3] + 1, "expires_at": row[4],
+            "project": {"id": row[1], "name": row[5], "area": row[6],
+                        "schedule": json.loads(row[7]), "cost": json.loads(row[8]),
+                        "plan_rooms": json.loads(row[9] or "[]"),
+                        "created_at": row[10]}}
+
+def share_list(user_id, project_id=None):
+    c = db_conn()
+    if project_id:
+        rows = c.execute("""SELECT s.token, s.project_id, p.name, s.views, s.expires_at
+                            FROM shares s JOIN projects p ON p.id=s.project_id
+                            WHERE s.user_id=? AND s.project_id=? ORDER BY s.id DESC""",
+                         (user_id, project_id)).fetchall()
+    else:
+        rows = c.execute("""SELECT s.token, s.project_id, p.name, s.views, s.expires_at
+                            FROM shares s JOIN projects p ON p.id=s.project_id
+                            WHERE s.user_id=? ORDER BY s.id DESC""", (user_id,)).fetchall()
+    c.close()
+    return [{"token": r[0], "project_id": r[1], "project_name": r[2],
+             "views": r[3], "expires_at": r[4]} for r in rows]
+
+def share_revoke(token, user_id):
+    c = db_conn()
+    cur = c.execute("DELETE FROM shares WHERE token=? AND user_id=?", (token, user_id))
+    c.commit()
+    ok = cur.rowcount > 0
+    c.close()
+    return ok
+
+def comment_add(token, item_id, author_name, body):
+    c = db_conn()
+    sh = c.execute("""SELECT project_id, user_id FROM shares
+                      WHERE token=? AND (expires_at IS NULL OR expires_at>?)""",
+                   (token, datetime.now().isoformat())).fetchone()
+    if not sh:
+        c.close()
+        return None
+    cnt = c.execute("SELECT COUNT(*) FROM comments WHERE share_token=?", (token,)).fetchone()[0]
+    if cnt >= 50:
+        c.close()
+        return {"error": "الحد الأقصى للتعليقات"}
+    cur = c.execute("""INSERT INTO comments (share_token, project_id, user_id, item_id,
+                       author_name, body, created_at) VALUES (?,?,?,?,?,?,?)""",
+                    (token, sh[0], sh[1], item_id,
+                     (author_name or "زائر")[:60], body[:1000],
+                     datetime.now().isoformat()))
+    c.commit()
+    cid = cur.lastrowid
+    c.close()
+    return {"id": cid}
+
+def comment_list_for_share(token):
+    c = db_conn()
+    rows = c.execute("""SELECT id, item_id, author_name, body, created_at
+                        FROM comments WHERE share_token=? ORDER BY id ASC""", (token,)).fetchall()
+    c.close()
+    return [{"id": r[0], "item_id": r[1], "author_name": r[2],
+             "body": r[3], "created_at": r[4]} for r in rows]
+
+def comment_list_for_user(user_id, project_id=None, unread_only=False):
+    c = db_conn()
+    q = """SELECT c.id, c.project_id, p.name, c.share_token, c.item_id,
+                  c.author_name, c.body, c.is_read, c.created_at
+           FROM comments c JOIN projects p ON p.id=c.project_id
+           WHERE c.user_id=?"""
+    params = [user_id]
+    if project_id:
+        q += " AND c.project_id=?"; params.append(project_id)
+    if unread_only:
+        q += " AND c.is_read=0"
+    q += " ORDER BY c.id DESC"
+    rows = c.execute(q, params).fetchall()
+    c.close()
+    return [{"id": r[0], "project_id": r[1], "project_name": r[2],
+             "share_token": r[3], "item_id": r[4], "author_name": r[5],
+             "body": r[6], "is_read": bool(r[7]), "created_at": r[8]} for r in rows]
+
+def comment_mark_read(cid, user_id):
+    c = db_conn()
+    cur = c.execute("UPDATE comments SET is_read=1 WHERE id=? AND user_id=?", (cid, user_id))
+    c.commit()
+    ok = cur.rowcount > 0
+    c.close()
+    return ok
+
+def comment_mark_all_read(user_id):
+    c = db_conn()
+    c.execute("UPDATE comments SET is_read=1 WHERE user_id=?", (user_id,))
+    c.commit()
+    c.close()
+
+def comment_unread_count(user_id):
+    c = db_conn()
+    n = c.execute("SELECT COUNT(*) FROM comments WHERE user_id=? AND is_read=0",
+                  (user_id,)).fetchone()[0]
+    c.close()
+    return n
+
+def comment_delete(cid, user_id):
+    c = db_conn()
+    cur = c.execute("DELETE FROM comments WHERE id=? AND user_id=?", (cid, user_id))
+    c.commit()
+    ok = cur.rowcount > 0
+    c.close()
+    return ok
+
+# ============================================================
+#  قراءة المخططات
+# ============================================================
+def plan_pdf(data):
+    try:
+        import fitz
+    except ImportError:
+        return {"rooms": [], "total_area": 0, "method": "no_lib",
+                "note": "ثبّت PyMuPDF."}
+    doc = fitz.open(stream=data, filetype="pdf")
+    text = "\n".join(p.get_text() for p in doc)
+    doc.close()
+    pats = [r'([\u0600-\u06FFa-zA-Z\s]{2,30}?)\s*[:\-]?\s*(\d+(?:\.\d+)?)\s*(?:م2|م²|م مربع|m2|m²)',
+            r'(\d+(?:\.\d+)?)\s*(?:م2|م²|م مربع|m2|m²)\s*[:\-]?\s*([\u0600-\u06FFa-zA-Z\s]{2,30})']
+    rooms = []
+    for pat in pats:
+        for m in re.finditer(pat, text):
+            g = m.groups()
+            if g[1].replace('.', '').isdigit():
+                nm, v = g[0].strip(), float(g[1])
+            else:
+                nm, v = g[1].strip(), float(g[0])
+            if 1 <= v <= 500:
+                rooms.append({"name": nm or f"مساحة {len(rooms)+1}", "area": v})
+    seen, uniq = set(), []
+    for r in rooms:
+        k = (r["name"], r["area"])
+        if k not in seen:
+            seen.add(k); uniq.append(r)
+    total = round(sum(r["area"] for r in uniq), 2) if uniq else 0
+    return {"rooms": uniq, "total_area": total, "method": "text_extraction",
+            "confidence": "high" if total > 20 else "low",
+            "note": "إذا لم تظهر المساحات، أدخلها يدويًا."}
+
+# ============================================================
+#  المحادثة
+# ============================================================
+def chat_answer(q, schedule, cost, area):
+    key = os.environ.get("OPENAI_API_KEY")
+    if key:
+        try:
+            from openai import OpenAI
+            client = OpenAI(api_key=key)
+            ctx = {"area": area, "grand_total": cost["grand_total"],
+                   "total_days": schedule["total_days"],
+                   "critical_path": schedule["critical_path"],
+                   "cost_rows": cost["rows"], "schedule": schedule["details"]}
+            r = client.chat.completions.create(
+                model="gpt-4o-mini",
+                messages=[{"role": "system", "content":
+                           "أنت مهندس تشطيبات مصري. أجب بالعربية باختصار من البيانات:\n" + str(ctx)},
+                          {"role": "user", "content": q}],
+                temperature=0.2)
+            return {"answer": r.choices[0].message.content, "source": "llm"}
+        except Exception:
+            pass
+    q2 = q.strip()
+    if any(k in q2 for k in ["التكلفة", "تكلفة", "الإجمالي", "الميزانية", "كام", "بكام"]):
+        mx = max(cost["rows"], key=lambda r: r["total"])
+        return {"answer": f"التكلفة التقديرية ({area} م²) = **{cost['grand_total']:,.0f} جنيه**. أغلى بند: **{mx['name']}**.", "source": "rule"}
+    if any(k in q2 for k in ["المدة", "وقت", "كم يوم", "هياخد", "يستغرق", "الجدول"]):
+        return {"answer": f"إجمالي المدة **{schedule['total_days']} يوم**. المسار الحرج: {' ← '.join(schedule['critical_path'])}.", "source": "rule"}
+    if "حرج" in q2:
+        return {"answer": f"المسار الحرج: **{' ← '.join(schedule['critical_path'])}**.", "source": "rule"}
+    for row in cost["rows"]:
+        if row["name"] in q2:
+            return {"answer": f"بند **{row['name']}**: {row['quantity']} {row['unit']} × {row['unit_price']:,.0f} = **{row['total']:,.0f} جنيه**.", "source": "rule"}
+    for d in schedule["details"]:
+        if d["name"] in q2:
+            return {"answer": f"**{d['name']}** يبدأ يوم {d['start_day']}، ينتهي يوم {d['end_day']}، يعتمد على: {', '.join(d['deps']) or 'لا شيء'}.", "source": "rule"}
+    if "مراحل" in q2:
+        ph = {}
+        for d in schedule["details"]:
+            ph.setdefault(d["phase"], []).append(d["name"])
+        return {"answer": "المراحل:\n" + "\n".join(f"- **{k}**: {', '.join(v)}" for k, v in ph.items()), "source": "rule"}
+    return {"answer": "اسألني عن: التكلفة، المدة، المسار الحرج، سعر بند، أو موعد بدء بند.", "source": "rule"}
+
+# ============================================================
+#  التصدير
+# ============================================================
+def export_excel(schedule, cost, name):
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill, Alignment
+    wb = Workbook()
+    ws = wb.active; ws.title = "المقايسة"; ws.sheet_view.rightToLeft = True
+    hf = Font(bold=True, color="FFFFFF"); hfill = PatternFill("solid", fgColor="1F4E5F")
+    ctr = Alignment(horizontal="center")
+    ws.append([f"مشروع: {name}"]); ws.merge_cells("A1:F1")
+    ws.append([])
+    ws.append(["البند", "المرحلة", "الكمية", "الوحدة", "سعر الوحدة", "الإجمالي"])
+    for c in ws[3]: c.font = hf; c.fill = hfill; c.alignment = ctr
+    for r in cost["rows"]:
+        ws.append([r["name"], r["phase"], r["quantity"], r["unit"], r["unit_price"], r["total"]])
+    ws.append([]); tr = ws.max_row + 1
+    ws.cell(tr, 5, "الإجمالي").font = Font(bold=True)
+    ws.cell(tr, 6, cost["grand_total"]).font = Font(bold=True)
+
+    ws2 = wb.create_sheet("الجدول"); ws2.sheet_view.rightToLeft = True
+    ws2.append(["البند", "المرحلة", "البداية", "النهاية", "المدة", "الاعتماديات"])
+    for c in ws2[1]: c.font = hf; c.fill = hfill; c.alignment = ctr
+    for d in schedule["details"]:
+        ws2.append([d["name"], d["phase"], d["start_day"], d["end_day"], d["duration"], ", ".join(d["deps"]) or "-"])
+    ws2.append([]); ws2.append(["إجمالي المدة", "", "", "", schedule["total_days"]])
+    ws2.append(["المسار الحرج", " ← ".join(schedule["critical_path"])])
+
+    ws3 = wb.create_sheet("ملخص"); ws3.sheet_view.rightToLeft = True
+    ws3.append(["المشروع", name]); ws3.append(["التكلفة", cost["grand_total"]])
+    ws3.append(["المدة", schedule["total_days"]])
+    ws3.append(["المسار الحرج", " ← ".join(schedule["critical_path"])])
+
+    buf = BytesIO(); wb.save(buf); buf.seek(0)
+    return buf.getvalue()
+
+def export_pdf(schedule, cost, name):
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib import colors
+    from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+    from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle
+    from reportlab.pdfbase import pdfmetrics
+    from reportlab.pdfbase.ttfonts import TTFont
+    import arabic_reshaper
+    from bidi.algorithm import get_display
+
+    def ar(t):
+        return get_display(arabic_reshaper.reshape(str(t)))
+
+    font = "Helvetica"
+    for path in ["/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                 "C:/Windows/Fonts/arial.ttf",
+                 "/System/Library/Fonts/Supplemental/Arial.ttf"]:
+        if os.path.exists(path):
+            try:
+                pdfmetrics.registerFont(TTFont("Arabic", path)); font = "Arabic"; break
+            except Exception:
+                pass
+
+    buf = BytesIO()
+    doc = SimpleDocTemplate(buf, pagesize=A4, rightMargin=40, leftMargin=40,
+                            topMargin=40, bottomMargin=40)
+    st = getSampleStyleSheet()
+    title = ParagraphStyle("t", parent=st["Title"], fontName=font, fontSize=18, alignment=2,
+                           textColor=colors.HexColor("#1f4e5f"))
+    h2 = ParagraphStyle("h2", parent=st["Heading2"], fontName=font, fontSize=13, alignment=2,
+                        textColor=colors.HexColor("#1f4e5f"))
+    n = ParagraphStyle("n", parent=st["Normal"], fontName=font, fontSize=10, alignment=2)
+
+    story = [Paragraph(ar("مقايسة مشروع التشطيب"), title),
+             Paragraph(ar(f"المشروع: {name}"), n), Spacer(1, 12)]
+
+    summary = [[ar("التكلفة (جنيه)"), ar("المدة (يوم)"), ar("المسار الحرج")],
+               [f"{cost['grand_total']:,.0f}", str(schedule["total_days"]),
+                ar(" ← ".join(schedule["critical_path"]))]]
+    t = Table(summary, colWidths=[150, 120, 230])
+    t.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1f4e5f")),
+        ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+        ("FONTNAME", (0, 0), (-1, -1), font),
+        ("FONTSIZE", (0, 0), (-1, -1), 10),
+        ("ALIGN", (0, 0), (-1, -1), "CENTER"),
+        ("GRID", (0, 0), (-1, -1), 0.5, colors.grey)]))
+    story += [t, Spacer(1, 16), Paragraph(ar("تفاصيل المقايسة"), h2)]
+
+    data = [[ar("البند"), ar("المرحلة"), ar("الكمية"), ar("الوحدة"), ar("سعر الوحدة"), ar("الإجمالي")]]
+    for r in cost["rows"]:
+        data.append([ar(r["name"]), ar(r["phase"]), str(r["quantity"]), ar(r["unit"]),
+                     f"{r['unit_price']:,.0f}", f"{r['total']:,.0f}"])
+    data.append([ar("الإجمالي"), "", "", "", "", f"{cost['grand_total']:,.0f}"])
+    tt = Table(data, colWidths=[120, 60, 50, 50, 70, 80], repeatRows=1)
+    tt.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1f4e5f")),
+        ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+        ("BACKGROUND", (0, -1), (-1, -1), colors.HexColor("#e8f0f2")),
+        ("FONTNAME", (0, 0), (-1, -1), font),
+        ("FONTSIZE", (0, 0), (-1, -1), 9),
+        ("ALIGN", (0, 0), (-1, -1), "CENTER"),
+        ("GRID", (0, 0), (-1, -1), 0.4, colors.grey)]))
+    story.append(tt)
+    doc.build(story)
+    buf.seek(0)
+    return buf.getvalue()
+
+# ============================================================
+#  تطبيق Flask
+# ============================================================
+app = Flask(__name__)
+app.secret_key = os.environ.get("SECRET_KEY", "dev-secret-change-me")
+
+login_manager = LoginManager(app)
+login_manager.login_view = "login"
+db_init()
+
+class User(UserMixin):
+    def __init__(self, uid, uname):
+        self.id = uid
+        self.username = uname
+
+@login_manager.user_loader
+def load_user(uid):
+    u = user_get(int(uid))
+    return User(u["id"], u["username"]) if u else None
+
+# ---------- صفحات المصادقة ----------
+@app.route("/register", methods=["GET", "POST"])
+def register():
+    if request.method == "POST":
+        u = request.form["username"].strip()
+        p = request.form["password"]
+        if len(p) < 6:
+            flash("كلمة المرور 6 أحرف على الأقل", "error")
+            return redirect(url_for("register"))
+        uid = user_create(u, p)
+        if not uid:
+            flash("اسم المستخدم مستخدم", "error")
+            return redirect(url_for("register"))
+        login_user(User(uid, u))
+        return redirect(url_for("index"))
+    return render_template_string(TEMPLATE_AUTH, mode="register")
+
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    if request.method == "POST":
+        u = user_verify(request.form["username"], request.form["password"])
+        if not u:
+            flash("بيانات غير صحيحة", "error")
+            return redirect(url_for("login"))
+        login_user(User(u["id"], u["username"]))
+        return redirect(url_for("index"))
+    return render_template_string(TEMPLATE_AUTH, mode="login")
+
+@app.route("/logout")
+@login_required
+def logout():
+    logout_user()
+    return redirect(url_for("login"))
+
+@app.route("/")
+@login_required
+def index():
+    return render_template_string(TEMPLATE_INDEX, username=current_user.username)
+
+# ---------- API الحساب ----------
+@app.route("/api/calculate", methods=["POST"])
+@login_required
+def api_calculate():
+    d = request.get_json(force=True)
+    area = int(d.get("area", 100))
+    return jsonify({"schedule": build_schedule(area),
+                    "cost": calc_cost(area, d.get("overrides", {}))})
+
+@app.route("/api/upload_plan", methods=["POST"])
+@login_required
+def api_upload_plan():
+    if "file" not in request.files:
+        return jsonify({"error": "لم يُرفع ملف"}), 400
+    f = request.files["file"]
+    ext = f.filename.rsplit(".", 1)[-1].lower()
+    data = f.read()
+    if ext == "pdf":
+        return jsonify(plan_pdf(data))
+    return jsonify({"rooms": [], "total_area": 0, "method": "manual",
+                    "note": "أدخل المساحة يدويًا (قراءة الصور تحتاج مفتاح OpenAI)."})
+
+@app.route("/api/whatif", methods=["POST"])
+@login_required
+def api_whatif():
+    d = request.get_json(force=True)
+    return jsonify(compare_whatif(int(d.get("area", 100))))
+
+@app.route("/api/save_project", methods=["POST"])
+@login_required
+def api_save_project():
+    d = request.get_json(force=True)
+    area = int(d["area"])
+    ov = d.get("overrides", {})
+    pid = project_save(current_user.id, d.get("name", "مشروع"), area, ov,
+                       build_schedule(area), calc_cost(area, ov),
+                       d.get("plan_rooms", []))
+    return jsonify({"id": pid})
+
+@app.route("/api/projects")
+@login_required
+def api_projects():
+    return jsonify(project_list(current_user.id))
+
+@app.route("/api/projects/<int:pid>", methods=["DELETE"])
+@login_required
+def api_project_delete(pid):
+    project_delete(pid, current_user.id)
+    return jsonify({"ok": True})
+
+# ---------- التصدير ----------
+@app.route("/api/export/<int:pid>/excel")
+@login_required
+def api_export_excel(pid):
+    p = project_get(pid, current_user.id)
+    if not p: abort(404)
+    return send_file(BytesIO(export_excel(p["schedule"], p["cost"], p["name"])),
+                     mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                     as_attachment=True, download_name=f"{p['name']}.xlsx")
+
+@app.route("/api/export/<int:pid>/pdf")
+@login_required
+def api_export_pdf(pid):
+    p = project_get(pid, current_user.id)
+    if not p: abort(404)
+    return send_file(BytesIO(export_pdf(p["schedule"], p["cost"], p["name"])),
+                     mimetype="application/pdf", as_attachment=True,
+                     download_name=f"{p['name']}.pdf")
+
+# ---------- القوالب ----------
+@app.route("/api/templates")
+@login_required
+def api_templates():
+    out = []
+    for t in TEMPLATES:
+        c = calc_cost(t["area"], None, t["multipliers"])
+        out.append({"id": t["id"], "name": t["name"], "description": t["description"],
+                    "area": t["area"], "level": t["level"], "icon": t["icon"],
+                    "notes": t["notes"], "estimated_total": c["grand_total"],
+                    "is_personal": False})
+    c = db_conn()
+    rows = c.execute("""SELECT id, name, description, area, multipliers, level, icon, notes
+                        FROM user_templates WHERE user_id=? ORDER BY id DESC""",
+                     (current_user.id,)).fetchall()
+    c.close()
+    for r in rows:
+        mult = json.loads(r[4] or "{}")
+        co = calc_cost(r[3], None, mult)
+        out.append({"id": f"u_{r[0]}", "name": r[1], "description": r[2],
+                    "area": r[3], "level": r[5], "icon": r[6], "notes": r[7],
+                    "estimated_total": co["grand_total"], "is_personal": True})
+    return jsonify(out)
+
+def find_template(tid, user_id):
+    for t in TEMPLATES:
+        if t["id"] == tid:
+            return t
+    if tid.startswith("u_"):
+        c = db_conn()
+        r = c.execute("""SELECT name, description, area, multipliers, level, icon, notes
+                         FROM user_templates WHERE id=? AND user_id=?""",
+                      (int(tid[2:]), user_id)).fetchone()
+        c.close()
+        if r:
+            return {"id": tid, "name": r[0], "description": r[1], "area": r[2],
+                    "multipliers": json.loads(r[3] or "{}"), "level": r[4],
+                    "icon": r[5], "notes": r[6]}
+    return None
+
+@app.route("/api/templates/<tid>/preview")
+@login_required
+def api_template_preview(tid):
+    t = find_template(tid, current_user.id)
+    if not t: abort(404)
+    q = get_quantities(t["area"], t["multipliers"])
+    return jsonify({"template": t, "quantities": q,
+                    "schedule": build_schedule(t["area"]),
+                    "cost": calc_cost(t["area"], q, t["multipliers"])})
+
+@app.route("/api/templates/<tid>/apply", methods=["POST"])
+@login_required
+def api_template_apply(tid):
+    t = find_template(tid, current_user.id)
+    if not t: abort(404)
+    d = request.get_json(force=True) or {}
+    nm = d.get("name") or t["name"]
+    q = get_quantities(t["area"], t["multipliers"])
+    pid = project_save(current_user.id, nm, t["area"], q,
+                       build_schedule(t["area"]),
+                       calc_cost(t["area"], q, t["multipliers"]), [], tid)
+    return jsonify({"id": pid, "name": nm})
+
+@app.route("/api/projects/<int:pid>/save_as_template", methods=["POST"])
+@login_required
+def api_save_as_template(pid):
+    p = project_get(pid, current_user.id)
+    if not p: abort(404)
+    d = request.get_json(force=True) or {}
+    qty = {r["id"]: r["quantity"] for r in p["cost"]["rows"]}
+    mult = derive_multipliers(p["area"], qty)
+    c = db_conn()
+    cur = c.execute("""INSERT INTO user_templates
+        (user_id, name, description, area, multipliers, level, icon, notes,
+         source_project_id, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)""",
+        (current_user.id, d.get("name") or f"{p['name']} (قالب)",
+         d.get("description") or f"مستخلص من {p['name']}", p["area"],
+         json.dumps(mult, ensure_ascii=False), "مخصص", "⭐", "",
+         pid, datetime.now().isoformat()))
+    c.commit(); tid = cur.lastrowid; c.close()
+    return jsonify({"id": tid, "template_id": f"u_{tid}"})
+
+@app.route("/api/my-templates/<int:tid>", methods=["PATCH"])
+@login_required
+def api_update_template(tid):
+    d = request.get_json(force=True) or {}
+    allowed = {"name", "description", "icon", "level", "notes"}
+    fields = {k: v for k, v in d.items() if k in allowed}
+    if not fields: return jsonify({"error": "لا حقول"}), 400
+    sets = ", ".join(f"{k}=?" for k in fields)
+    c = db_conn()
+    cur = c.execute(f"UPDATE user_templates SET {sets} WHERE id=? AND user_id=?",
+                    list(fields.values()) + [tid, current_user.id])
+    c.commit(); ok = cur.rowcount > 0; c.close()
+    if not ok: abort(404)
+    return jsonify({"ok": True})
+
+@app.route("/api/my-templates/<int:tid>", methods=["DELETE"])
+@login_required
+def api_delete_template(tid):
+    c = db_conn()
+    cur = c.execute("DELETE FROM user_templates WHERE id=? AND user_id=?",
+                    (tid, current_user.id))
+    c.commit(); ok = cur.rowcount > 0; c.close()
+    if not ok: abort(404)
+    return jsonify({"ok": True})
+
+# ---------- المحادثة ----------
+@app.route("/api/chat", methods=["POST"])
+@login_required
+def api_chat():
+    d = request.get_json(force=True)
+    q = (d.get("question") or "").strip()
+    if not q: return jsonify({"error": "سؤال فارغ"}), 400
+    area = int(d.get("area", 100))
+    s = d.get("schedule") or build_schedule(area)
+    c = d.get("cost") or calc_cost(area)
+    return jsonify(chat_answer(q, s, c, area))
+
+# ---------- المشاركة ----------
+@app.route("/api/projects/<int:pid>/share", methods=["POST"])
+@login_required
+def api_share(pid):
+    d = request.get_json(force=True) or {}
+    r = share_create(pid, current_user.id, d.get("expires_days"))
+    if not r: abort(404)
+    return jsonify({"token": r["token"], "url": url_for("public_share", token=r["token"], _external=True),
+                    "expires_at": r["expires_at"], "reused": r["reused"]})
+
+@app.route("/api/projects/<int:pid>/shares")
+@login_required
+def api_shares(pid):
+    return jsonify(share_list(current_user.id, pid))
+
+@app.route("/api/shares/<token>", methods=["DELETE"])
+@login_required
+def api_revoke_share(token):
+    if share_revoke(token, current_user.id): return jsonify({"ok": True})
+    abort(404)
+
+@app.route("/share/<token>")
+def public_share(token):
+    d = share_get(token)
+    if not d:
+        return render_template_string(TEMPLATE_SHARE_ERR), 404
+    return render_template_string(TEMPLATE_SHARE,
+        project=d["project"], schedule=d["project"]["schedule"],
+        cost=d["project"]["cost"], views=d["views"],
+        expires_at=d["expires_at"], comments=comment_list_for_share(token),
+        token=token)
+
+# ---------- التعليقات ----------
+@app.route("/api/share/<token>/comments", methods=["POST"])
+def api_add_comment(token):
+    d = request.get_json(force=True) or {}
+    body = (d.get("body") or "").strip()
+    if len(body) < 2: return jsonify({"error": "قصير جدًا"}), 400
+    r = comment_add(token, d.get("item_id"),
+                    (d.get("author_name") or "").strip() or None, body)
+    if not r: return jsonify({"error": "رابط غير صالح"}), 404
+    if "error" in r: return jsonify(r), 429
+    return jsonify(r), 201
+
+@app.route("/api/comments")
+@login_required
+def api_comments():
+    pid = request.args.get("project_id", type=int)
+    unread = request.args.get("unread") == "1"
+    return jsonify(comment_list_for_user(current_user.id, pid, unread))
+
+@app.route("/api/comments/unread_count")
+@login_required
+def api_comments_unread():
+    return jsonify({"count": comment_unread_count(current_user.id)})
+
+@app.route("/api/comments/<int:cid>/read", methods=["POST"])
+@login_required
+def api_comment_read(cid):
+    if comment_mark_read(cid, current_user.id): return jsonify({"ok": True})
+    abort(404)
+
+@app.route("/api/comments/mark_all_read", methods=["POST"])
+@login_required
+def api_comment_mark_all():
+    comment_mark_all_read(current_user.id)
+    return jsonify({"ok": True})
+
+@app.route("/api/comments/<int:cid>", methods=["DELETE"])
+@login_required
+def api_comment_delete(cid):
+    if comment_delete(cid, current_user.id): return jsonify({"ok": True})
+    abort(404)
+
+
+# ============================================================
+#  القوالب (HTML)
+# ============================================================
+TEMPLATE_AUTH = """
+<!DOCTYPE html><html lang="ar" dir="rtl"><head><meta charset="UTF-8">
+<title>Muqawil AI</title><style>
+body{font-family:sans-serif;background:#f5f3ef;margin:0;padding:40px 20px}
+.auth{max-width:360px;margin:40px auto;background:#fff;padding:28px;border-radius:12px;box-shadow:0 4px 20px rgba(0,0,0,.08)}
+.auth h2{color:#1f4e5f;text-align:center;margin-top:0}
+.auth label{display:block;margin-bottom:14px;font-size:14px}
+.auth input{width:100%;padding:10px;margin-top:6px;border:1px solid #ccc;border-radius:6px;box-sizing:border-box}
+.auth button{width:100%;padding:12px;background:#1f4e5f;color:#fff;border:0;border-radius:6px;cursor:pointer}
+.auth p{text-align:center;font-size:13px}.auth a{color:#1f4e5f}
+.flash{padding:10px;margin-bottom:12px;border-radius:6px;background:#f8d7da;color:#721c24}
+</style></head><body>
+<div class="auth">
+{% for c,m in get_flashed_messages(with_categories=true) %}<div class="flash">{{m}}</div>{% endfor %}
+<h2>{{ 'تسجيل الدخول' if mode=='login' else 'حساب جديد' }}</h2>
+<form method="post">
+<label>اسم المستخدم<input name="username" required></label>
+<label>كلمة المرور<input name="password" type="password" required minlength="6"></label>
+<button type="submit">{{ 'دخول' if mode=='login' else 'إنشاء' }}</button>
+</form>
+<p>{% if mode=='login' %}ليس لديك حساب؟ <a href="/register">سجل الآن</a>
+{% else %}لديك حساب؟ <a href="/login">دخول</a>{% endif %}</p>
+</div></body></html>
+"""
+
+TEMPLATE_INDEX = """
+<!DOCTYPE html><html lang="ar" dir="rtl"><head><meta charset="UTF-8">
+<title>Muqawil AI</title><link rel="stylesheet" href="/static/style.css"></head>
+<body>
+<header class="topbar"><div class="brand">🏗️ Muqawil AI</div>
+<div class="userbox">👤 {{ username }} | <a href="/logout">خروج</a></div></header>
+
+<section class="controls">
+<label>المساحة: <input type="number" id="area" value="120" min="20"></label>
+<label>اسم المشروع: <input type="text" id="pname" value="شقة 120م"></label>
+<button onclick="run()">احسب</button>
+<button onclick="saveProject()" class="secondary">💾 حفظ</button>
+</section>
+
+<section class="panel" id="templates-panel">
+<h2>🚀 القوالب</h2>
+<div class="tabs">
+<button class="tab active" onclick="switchTab('all')" id="tab-all">🌐 الكل</button>
+<button class="tab" onclick="switchTab('personal')" id="tab-personal">⭐ قوالبي</button>
+</div>
+<div id="templates-grid" class="templates-grid"><p>تحميل...</p></div>
+</section>
+
+<section id="summary" class="summary hidden"></section>
+
+<section class="panels">
+<div class="panel"><h2>📅 الجدول الزمني</h2>
+<table id="schedule-table"><thead><tr><th>البند</th><th>المرحلة</th>
+<th>البداية</th><th>النهاية</th><th>المدة</th></tr></thead><tbody></tbody></table></div>
+<div class="panel"><h2>💰 المقايسة</h2>
+<table id="cost-table"><thead><tr><th>البند</th><th>الكمية</th>
+<th>الوحدة</th><th>سعر الوحدة</th><th>الإجمالي</th></tr></thead>
+<tbody></tbody><tfoot><tr><td colspan="4">الإجمالي</td>
+<td id="grand-total"></td></tr></tfoot></table></div>
+</section>
+
+<section class="panel"><h2>💬 اسأل المهندس</h2>
+<div id="chat-log" class="chat-log"></div>
+<div class="chat-input"><input id="chat-q" placeholder="كام تكلفة الدهانات؟"
+onkeydown="if(event.key==='Enter')ask()"><button onclick="ask()">إرسال</button></div>
+</section>
+
+<section class="panel"><h2>🔀 What-if</h2>
+<div id="whatif-content"><p>اضغط "احسب".</p></div></section>
+
+<section class="panel" id="comments-panel">
+<div class="panel-header"><h2>💬 تعليقات العملاء
+<span id="unread-badge" class="unread-badge hidden">0</span></h2>
+<div class="panel-actions"><button onclick="loadComments()" class="small">🔄</button>
+<button onclick="markAllRead()" class="small secondary">✓ الكل</button></div></div>
+<div id="comments-container"><p class="hint">لا تعليقات.</p></div>
+</section>
+
+<section class="panel"><h2>📁 مشاريعي</h2>
+<div id="projects-list"><p>لا مشاريع.</p></div></section>
+
+<div id="modal" class="modal hidden"><div class="modal-content">
+<span class="close" onclick="closeModal()">×</span>
+<div id="modal-body"></div></div></div>
+
+<script src="/static/app.js"></script>
+</body></html>
+"""
+
+TEMPLATE_SHARE = """
+<!DOCTYPE html><html lang="ar" dir="rtl"><head><meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>{{ project.name }} — مقايسة</title><link rel="stylesheet" href="/static/style.css"></head>
+<body class="share-page">
+<header class="share-header"><div class="brand">🏗️ Muqawil AI</div>
+<div class="share-meta"><span class="badge shared">مشاركة</span>
+<span class="views">👁️ {{ views }}</span></div></header>
+<main class="share-container">
+<div class="share-title"><h1>{{ project.name }}</h1>
+<p class="hint">{{ project.area }} م² | {{ project.created_at[:10] }}
+{% if expires_at %} | صالح حتى {{ expires_at[:10] }}{% endif %}</p></div>
+
+<div class="summary">
+<div class="card"><strong>التكلفة</strong><br>{{ "{:,.0f}".format(cost.grand_total) }} جنيه</div>
+<div class="card"><strong>المدة</strong><br>{{ schedule.total_days }} يوم</div>
+<div class="card"><strong>البنود</strong><br>{{ cost.rows|length }}</div>
+<div class="card"><strong>المسار الحرج</strong><br><span class="critical">{{ schedule.critical_path|join(' ← ') }}</span></div>
+</div>
+
+<div class="panel"><h2>💰 المقايسة</h2>
+<table><thead><tr><th>البند</th><th>المرحلة</th><th>الكمية</th>
+<th>الوحدة</th><th>سعر الوحدة</th><th>الإجمالي</th></tr></thead><tbody>
+{% for r in cost.rows %}<tr><td>{{ r.name }}</td><td>{{ r.phase }}</td>
+<td>{{ r.quantity }}</td><td>{{ r.unit }}</td>
+<td>{{ "{:,.0f}".format(r.unit_price) }}</td>
+<td>{{ "{:,.0f}".format(r.total) }}</td></tr>{% endfor %}
+</tbody><tfoot><tr><td colspan="5">الإجمالي</td>
+<td><strong>{{ "{:,.0f}".format(cost.grand_total) }} جنيه</strong></td></tr></tfoot></table></div>
+
+<div class="panel"><h2>📅 الجدول</h2>
+<table><thead><tr><th>البند</th><th>المرحلة</th><th>البداية</th>
+<th>النهاية</th><th>المدة</th></tr></thead><tbody>
+{% for d in schedule.details %}<tr><td>{{ d.name }}</td><td>{{ d.phase }}</td>
+<td>{{ d.start_day }}</td><td>{{ d.end_day }}</td>
+<td>{{ d.duration }}</td></tr>{% endfor %}</tbody></table></div>
+
+<div class="panel comments-panel"><h2>💬 تعليقاتك</h2>
+<div id="comments-list" class="comments-list">
+{% for c in comments %}<div class="comment">
+<div class="comment-head"><strong>{{ c.author_name }}</strong>
+<span class="comment-date">{{ c.created_at[:16].replace('T',' ') }}</span></div>
+{% if c.item_id %}<div class="comment-item">📌 {{ c.item_id }}</div>{% endif %}
+<div class="comment-body">{{ c.body }}</div></div>
+{% else %}<p class="empty-comments">كن أول من يعلّق.</p>{% endfor %}</div>
+<form id="comment-form" onsubmit="submitComment(event)" class="comment-form">
+<div class="form-row"><input id="c-author" placeholder="اسمك (اختياري)" maxlength="60">
+<select id="c-item"><option value="">تعليق عام</option>
+{% for r in cost.rows %}<option value="{{ r.id }}">{{ r.name }}</option>{% endfor %}
+</select></div>
+<textarea id="c-body" placeholder="ملاحظتك..." maxlength="1000" required></textarea>
+<div class="form-row"><span class="hint small">1000 حرف كحد أقصى</span>
+<button type="submit">📤 إرسال</button></div>
+<div id="c-result" class="hint"></div></form></div>
+
+<footer class="share-footer"><p class="hint">مُولَّد بواسطة <strong>Muqawil AI</strong></p></footer>
+</main>
+<script>
+async function submitComment(ev){
+ev.preventDefault();
+const body=document.getElementById('c-body').value.trim();
+const author=document.getElementById('c-author').value.trim();
+const itemId=document.getElementById('c-item').value||null;
+const res=document.getElementById('c-result');
+if(body.length<2){res.textContent='أطول.';res.style.color='#c0392b';return}
+const r=await fetch('/api/share/{{ token }}/comments',{method:'POST',
+headers:{'Content-Type':'application/json'},
+body:JSON.stringify({body,author_name:author,item_id:itemId})});
+const d=await r.json();
+if(!r.ok){res.textContent=d.error||'فشل';res.style.color='#c0392b';return}
+const list=document.getElementById('comments-list');
+if(list.querySelector('.empty-comments'))list.innerHTML='';
+const div=document.createElement('div');div.className='comment';
+div.innerHTML=`<div class="comment-head"><strong>${author||'زائر'}</strong>
+<span class="comment-date">الآن</span></div>
+${itemId?`<div class="comment-item">📌 ${itemId}</div>`:''}
+<div class="comment-body">${body.replace(/</g,'&lt;')}</div>`;
+list.appendChild(div);document.getElementById('c-body').value='';
+res.textContent='✅ تم الإرسال';res.style.color='#27ae60';
+}
+</script></body></html>
+"""
+
+TEMPLATE_SHARE_ERR = """
+<!DOCTYPE html><html lang="ar" dir="rtl"><head><meta charset="UTF-8">
+<title>رابط غير صالح</title><link rel="stylesheet" href="/static/style.css"></head>
+<body class="share-page"><div class="error-box"><h1>🔒</h1>
+<h2>الرابط غير صالح</h2><p>ربما أُوقف أو انتهت صلاحيته.</p></div></body></html>
+"""
+
+# ============================================================
+#  CSS
+# ============================================================
+CSS = """
+*{box-sizing:border-box;font-family:'Segoe UI',Tahoma,sans-serif}
+body{margin:0;padding:24px;background:#f5f3ef;color:#2b2b2b}
+.topbar{display:flex;justify-content:space-between;align-items:center;background:#1f4e5f;color:#fff;padding:12px 20px;margin:-24px -24px 20px}
+.topbar .brand{font-size:20px;font-weight:bold}
+.topbar a{color:#ffd;text-decoration:none;margin:0 8px}
+h2{color:#1f4e5f;font-size:18px;margin-top:0}
+.controls{margin:20px 0;display:flex;gap:12px;align-items:end;flex-wrap:wrap}
+.controls label{display:flex;flex-direction:column;gap:4px;font-size:13px}
+.controls input{padding:8px;border:1px solid #ccc;border-radius:6px;width:140px}
+button{padding:10px 18px;background:#1f4e5f;color:#fff;border:0;border-radius:6px;cursor:pointer}
+button:hover{background:#163a47}button.secondary{background:#6b8e23}
+button.secondary:hover{background:#55701c}button.danger{background:#c0392b}
+button.small{padding:6px 12px;font-size:12px}
+.panel{background:#fff;padding:20px;border-radius:12px;box-shadow:0 2px 8px rgba(0,0,0,.06);margin-bottom:20px}
+.summary{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:16px;margin-bottom:20px}
+.card{background:#fff;padding:16px;border-radius:10px;box-shadow:0 2px 6px rgba(0,0,0,.08);text-align:center}
+.card strong{color:#1f4e5f}
+.critical{font-size:12px;color:#6b8e23;font-weight:bold}
+.panels{display:grid;grid-template-columns:1fr 1fr;gap:20px;margin-bottom:20px}
+@media(max-width:900px){.panels{grid-template-columns:1fr}}
+table{width:100%;border-collapse:collapse;font-size:14px}
+th,td{padding:8px;border-bottom:1px solid #eee;text-align:right}
+th{background:#f0ece4}tfoot td{font-weight:bold;background:#faf8f3}
+.hidden{display:none}.hint{color:#666;font-size:13px}
+.tabs{display:flex;gap:8px;margin-bottom:12px}
+.tab{padding:8px 16px;background:#fff;border:1px solid #d0d7db;border-radius:8px;cursor:pointer;font-size:13px;color:#444}
+.tab.active{background:#1f4e5f;color:#fff;border-color:#1f4e5f;font-weight:bold}
+.templates-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:16px}
+.template-card{background:#fff;border:1px solid #e3e8eb;border-radius:12px;padding:16px;cursor:pointer;transition:.2s;display:flex;flex-direction:column;gap:8px}
+.template-card:hover{transform:translateY(-3px);box-shadow:0 6px 20px rgba(31,78,95,.15);border-color:#1f4e5f}
+.template-card.personal{border-color:#6b8e23}
+.t-icon{font-size:32px}.t-name{font-weight:bold;color:#1f4e5f}
+.t-desc{font-size:13px;color:#666;line-height:1.5;flex:1}
+.t-meta{display:flex;gap:10px;align-items:center;font-size:12px;color:#555}
+.t-price{font-weight:bold;color:#6b8e23}
+.badge{padding:2px 10px;border-radius:10px;font-size:11px}
+.badge.gold{background:#fff3cd;color:#856404}.badge.blue{background:#d1ecf1;color:#0c5460}
+.badge.gray{background:#e2e3e5;color:#383d41}.badge.personal{background:#d4edda;color:#155724;font-weight:bold}
+.badge.new{background:#e74c3c;color:#fff}.badge.shared{background:rgba(255,255,255,.2);padding:4px 10px}
+.t-actions{display:flex;gap:6px;margin-top:8px;padding-top:8px;border-top:1px solid #eee}
+.t-actions button{flex:1;padding:6px 8px;font-size:12px;background:#f0f4f6;color:#1f4e5f}
+.t-actions button.danger{background:#fbe6e6;color:#a12626}
+.chat-log{max-height:280px;overflow-y:auto;background:#fafbfc;padding:12px;border-radius:8px;margin-bottom:10px;min-height:80px}
+.msg{padding:10px 14px;margin-bottom:8px;border-radius:10px;max-width:85%;line-height:1.6}
+.msg.user{background:#1f4e5f;color:#fff;margin-right:auto;margin-left:0}
+.msg.bot{background:#e8f0f2;color:#1f4e5f;margin-left:auto;margin-right:0}
+.chat-input{display:flex;gap:8px}
+.chat-input input{flex:1;padding:10px;border:1px solid #ccc;border-radius:8px}
+.modal{position:fixed;inset:0;background:rgba(0,0,0,.5);display:flex;align-items:center;justify-content:center;z-index:1000;padding:20px}
+.modal.hidden{display:none}.modal-content{background:#fff;border-radius:12px;padding:24px;max-width:900px;width:100%;max-height:90vh;overflow-y:auto;position:relative}
+.modal-content .close{position:absolute;top:12px;left:16px;font-size:28px;cursor:pointer;color:#999}
+.modal-content label{display:block;margin-bottom:12px;font-size:13px}
+.modal-content input,.modal-content select,.modal-content textarea{width:100%;padding:8px;margin-top:4px;border:1px solid #ccc;border-radius:6px;font-family:inherit}
+.modal-actions{margin-top:20px;padding-top:16px;border-top:1px solid #eee;display:flex;gap:12px;flex-wrap:wrap;align-items:end}
+.panel-header{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:12px}
+.unread-badge{background:#e74c3c;color:#fff;padding:2px 10px;border-radius:12px;font-size:12px;font-weight:bold;margin-right:8px}
+.unread-badge.hidden{display:none}
+.comment{background:#f8fbfc;padding:12px 16px;border-radius:10px;margin-bottom:10px;border-right:4px solid #1f4e5f}
+.comment-head{display:flex;justify-content:space-between;font-size:13px;margin-bottom:4px}
+.comment-date{color:#999;font-size:11px}.comment-item{font-size:12px;color:#6b8e23;margin-bottom:4px;font-weight:bold}
+.comment-body{line-height:1.6}.empty-comments{color:#999;text-align:center;padding:20px}
+.comment-form{border-top:1px dashed #ddd;padding-top:16px}
+.comment-form .form-row{display:flex;gap:10px;margin-bottom:10px;align-items:center}
+.comment-form input,.comment-form select,.comment-form textarea{padding:10px;border:1px solid #ccc;border-radius:8px;font-family:inherit}
+.comment-form input,.comment-form select{flex:1}
+.comment-form textarea{width:100%;min-height:80px;resize:vertical}
+.comment-row{background:#fff;padding:14px 18px;border-radius:10px;margin-bottom:10px;border-right:4px solid #ddd}
+.comment-row.unread{border-right-color:#e74c3c;background:#fff8f8}
+.comment-project{background:#e8f0f2;color:#1f4e5f;padding:2px 8px;border-radius:8px;font-size:11px}
+.share-header{display:flex;justify-content:space-between;align-items:center;background:#1f4e5f;color:#fff;padding:16px 24px}
+.share-container{max-width:1100px;margin:0 auto;padding:24px}
+.share-title h1{color:#1f4e5f;margin-bottom:4px}
+.share-footer{text-align:center;margin:32px 0;color:#888}
+.share-page .panel{margin-bottom:20px}
+.error-box{max-width:500px;margin:100px auto;background:#fff;padding:40px;border-radius:16px;text-align:center}
+.error-box h1{font-size:64px;margin:0}
+.share-box{background:#f0f7f9;border:1px solid #d0e3e9;border-radius:10px;padding:16px;margin-top:8px}
+.link-row{display:flex;gap:8px;margin:8px 0}
+.link-row input{flex:1;padding:10px;border:1px solid #ccc;border-radius:6px;font-family:monospace;direction:ltr}
+.btn{display:inline-block;padding:8px 16px;border-radius:8px;text-decoration:none;color:#fff;font-size:13px}
+.btn.whatsapp{background:#25d366}.btn.email{background:#6b8e23}
+"""
+
+# ============================================================
+#  JS
+# ============================================================
+JS = """
+let currentData=null,allTemplates=[],currentTab='all';
+async function run(){
+const area=document.getElementById('area').value;
+const r=await fetch('/api/calculate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({area})});
+currentData=await r.json();render(currentData);
+const w=await fetch('/api/whatif',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({area})});
+renderWhatIf(await w.json());
+}
+function render(d){
+document.getElementById('summary').classList.remove('hidden');
+document.getElementById('summary').innerHTML=`
+<div class="card"><strong>المدة</strong><br>${d.schedule.total_days} يوم</div>
+<div class="card"><strong>التكلفة</strong><br>${d.cost.grand_total.toLocaleString('ar-EG')} جنيه</div>
+<div class="card"><strong>المسار الحرج</strong><br><span class="critical">${d.schedule.critical_path.join(' ← ')}</span></div>`;
+document.querySelector('#schedule-table tbody').innerHTML=d.schedule.details.map(x=>`<tr><td>${x.name}</td><td>${x.phase}</td><td>${x.start_day}</td><td>${x.end_day}</td><td>${x.duration}</td></tr>`).join('');
+document.querySelector('#cost-table tbody').innerHTML=d.cost.rows.map(x=>`<tr><td>${x.name}</td><td>${x.quantity}</td><td>${x.unit}</td><td>${x.unit_price.toLocaleString('ar-EG')}</td><td>${x.total.toLocaleString('ar-EG')}</td></tr>`).join('');
+document.getElementById('grand-total').textContent=d.cost.grand_total.toLocaleString('ar-EG')+' جنيه';
+}
+function renderWhatIf(d){
+let h='';
+for(const[k,v]of Object.entries(d)){
+h+=`<h3>${v.item_name}</h3><table><thead><tr><th>الخيار</th><th>سعر الوحدة</th><th>الكمية</th><th>الإجمالي</th><th>الفرق</th><th>أيام+</th><th>ملاحظة</th></tr></thead><tbody>`;
+v.options.forEach(o=>{const col=o.diff_vs_first>0?'#c0392b':o.diff_vs_first<0?'#27ae60':'#555';
+h+=`<tr><td>${o.option}</td><td>${o.unit_price.toLocaleString('ar-EG')}</td><td>${o.quantity}</td><td>${o.total.toLocaleString('ar-EG')}</td><td style="color:${col};font-weight:bold">${o.diff_vs_first>0?'+':''}${o.diff_vs_first.toLocaleString('ar-EG')}</td><td>${o.extra_days>0?'+':''}${o.extra_days}</td><td>${o.note}</td></tr>`});
+h+=`</tbody></table>`}
+document.getElementById('whatif-content').innerHTML=h||'<p>لا بدائل.</p>';
+}
+async function saveProject(){
+if(!currentData)return alert('احسب أولاً');
+const r=await fetch('/api/save_project',{method:'POST',headers:{'Content-Type':'application/json'},
+body:JSON.stringify({name:document.getElementById('pname').value,area:parseInt(document.getElementById('area').value)})});
+const d=await r.json();alert('تم الحفظ #'+d.id);loadProjects();
+}
+async function loadProjects(){
+const r=await fetch('/api/projects');const list=await r.json();
+const el=document.getElementById('projects-list');
+if(!list.length){el.innerHTML='<p>لا مشاريع.</p>';return}
+el.innerHTML=`<table><thead><tr><th>#</th><th>الاسم</th><th>المساحة</th><th>التكلفة</th><th>التاريخ</th><th>إجراء</th></tr></thead><tbody>`+
+list.map(p=>`<tr><td>${p.id}</td><td>${p.name}</td><td>${p.area} م²</td><td>${p.grand_total.toLocaleString('ar-EG')}</td><td>${p.created_at.slice(0,10)}</td><td class="action-cell"><a href="/api/export/${p.id}/excel">📊</a> <a href="/api/export/${p.id}/pdf">📄</a> <a href="#" onclick="saveAsTemplate(${p.id});return false">⭐</a> <a href="#" onclick="shareProject(${p.id});return false">🔗</a> <a href="#" onclick="del(${p.id});return false">🗑️</a></td></tr>`).join('')+`</tbody></table>`;
+}
+async function del(id){if(!confirm('حذف؟'))return;await fetch(`/api/projects/${id}`,{method:'DELETE'});loadProjects()}
+async function saveAsTemplate(pid){
+const name=prompt('اسم القالب:');if(!name)return;
+const r=await fetch(`/api/projects/${pid}/save_as_template`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name})});
+if(!r.ok)return alert('فشل');
+alert('✅ حُفظ');loadTemplates();switchTab('personal');
+}
+async function loadTemplates(){
+const r=await fetch('/api/templates');allTemplates=await r.json();renderTemplates();
+}
+function switchTab(t){currentTab=t;
+document.getElementById('tab-all').classList.toggle('active',t==='all');
+document.getElementById('tab-personal').classList.toggle('active',t==='personal');
+renderTemplates();
+}
+function renderTemplates(){
+const g=document.getElementById('templates-grid');
+let list=allTemplates;
+if(currentTab==='personal')list=list.filter(t=>t.is_personal);
+if(!list.length){g.innerHTML=currentTab==='personal'?'<p class="hint">لا قوالب شخصية. احفظ مشروعًا كقالب.</p>':'<p>لا قوالب.</p>';return}
+g.innerHTML=list.map(t=>`<div class="template-card ${t.is_personal?'personal':''}">
+<div class="t-icon">${t.icon||'📦'}</div>
+<div class="t-name">${t.name}</div>
+<div class="t-desc">${t.description||''}</div>
+<div class="t-meta"><span class="badge ${t.level==='فاخر'?'gold':t.level==='متوسط'?'blue':'gray'}">${t.level}</span><span>${t.area} م²</span>${t.is_personal?'<span class="badge personal">شخصي</span>':''}</div>
+<div class="t-price">≈ ${t.estimated_total.toLocaleString('ar-EG')} جنيه</div>
+<div class="t-actions"><button onclick="previewTemplate('${t.id}')">معاينة</button>${t.is_personal?`<button class="danger" onclick="deleteTemplate(${parseInt(t.id.replace('u_',''))})">🗑️</button>`:''}</div>
+</div>`).join('');
+}
+async function previewTemplate(tid){
+const r=await fetch(`/api/templates/${tid}/preview`);const d=await r.json();const t=d.template;
+const sr=d.schedule.details.map(x=>`<tr><td>${x.name}</td><td>${x.phase}</td><td>${x.start_day}</td><td>${x.end_day}</td><td>${x.duration}</td></tr>`).join('');
+const cr=d.cost.rows.map(x=>`<tr><td>${x.name}</td><td>${x.quantity}</td><td>${x.unit}</td><td>${x.unit_price.toLocaleString('ar-EG')}</td><td>${x.total.toLocaleString('ar-EG')}</td></tr>`).join('');
+document.getElementById('modal-body').innerHTML=`<h2>${t.icon||'📦'} ${t.name}</h2><p>${t.description||''}</p>
+<div class="summary"><div class="card"><strong>المساحة</strong><br>${t.area} م²</div>
+<div class="card"><strong>التكلفة</strong><br>${d.cost.grand_total.toLocaleString('ar-EG')}</div>
+<div class="card"><strong>المدة</strong><br>${d.schedule.total_days} يوم</div></div>
+<h3>📅 الجدول</h3><table><thead><tr><th>البند</th><th>المرحلة</th><th>البداية</th><th>النهاية</th><th>المدة</th></tr></thead><tbody>${sr}</tbody></table>
+<h3>💰 المقايسة</h3><table><thead><tr><th>البند</th><th>الكمية</th><th>الوحدة</th><th>سعر</th><th>الإجمالي</th></tr></thead><tbody>${cr}</tbody></table>
+<div class="modal-actions"><label>اسم المشروع: <input id="tpl-name" value="${t.name}"></label>
+<button onclick="applyTemplate('${t.id}')">✅ إنشاء</button></div>`;
+document.getElementById('modal').classList.remove('hidden');
+}
+async function applyTemplate(tid){
+const name=document.getElementById('tpl-name').value.trim();
+const r=await fetch(`/api/templates/${tid}/apply`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name})});
+const d=await r.json();closeModal();alert(`تم #${d.id}`);loadProjects();
+}
+async function deleteTemplate(tid){if(!confirm('حذف القالب؟'))return;
+const r=await fetch(`/api/my-templates/${tid}`,{method:'DELETE'});
+if(!r.ok)return alert('فشل');loadTemplates();alert('🗑️');}
+function closeModal(){document.getElementById('modal').classList.add('hidden')}
+async function ask(){
+const q=document.getElementById('chat-q').value.trim();if(!q)return;
+const log=document.getElementById('chat-log');
+log.innerHTML+=`<div class="msg user">${q}</div>`;document.getElementById('chat-q').value='';
+const r=await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},
+body:JSON.stringify({question:q,area:parseInt(document.getElementById('area').value),schedule:currentData?.schedule,cost:currentData?.cost})});
+const d=await r.json();
+const f=(d.answer||'').replace(/\\*\\*(.*?)\\*\\*/g,'<b>$1</b>').replace(/\\n/g,'<br>');
+log.innerHTML+=`<div class="msg bot">${f}</div>`;log.scrollTop=log.scrollHeight;
+}
+async function shareProject(pid){
+document.getElementById('modal-body').innerHTML=`<h2>🔗 مشاركة</h2>
+<label>الصلاحية: <select id="share-expiry"><option value="">بلا</option><option value="7">7 أيام</option><option value="30">30</option><option value="90">90</option></select></label>
+<div class="modal-actions"><button onclick="doCreateShare(${pid})">إنشاء الرابط</button></div>
+<div id="share-result"></div><div id="shares-list"></div>`;
+document.getElementById('modal').classList.remove('hidden');loadSharesList(pid);
+}
+async function doCreateShare(pid){
+const days=document.getElementById('share-expiry').value;
+const r=await fetch(`/api/projects/${pid}/share`,{method:'POST',headers:{'Content-Type':'application/json'},
+body:JSON.stringify(days?{expires_days:parseInt(days)}:{})});
+const d=await r.json();
+document.getElementById('share-result').innerHTML=`<div class="share-box"><p><strong>${d.reused?'موجود':'✅ جديد'}</strong></p>
+<div class="link-row"><input value="${d.url}" readonly onclick="this.select()"><button onclick="navigator.clipboard.writeText(this.previousElementSibling.value);alert('تم')">📋</button></div>
+<div style="display:flex;gap:8px;margin-top:8px"><a href="https://wa.me/?text=${encodeURIComponent('مقايسة: '+d.url)}" target="_blank" class="btn whatsapp">📱 واتساب</a></div></div>`;
+loadSharesList(pid);
+}
+async function loadSharesList(pid){
+const r=await fetch(`/api/projects/${pid}/shares`);const list=await r.json();
+const el=document.getElementById('shares-list');
+if(!list.length){el.innerHTML='';return}
+el.innerHTML=`<h3>روابط (${list.length})</h3><table><thead><tr><th>Token</th><th>مشاهدات</th><th>إجراء</th></tr></thead><tbody>`+
+list.map(s=>`<tr><td><a href="/share/${s.token}" target="_blank">${s.token.slice(0,8)}…</a></td><td>${s.views}</td><td><button class="small danger" onclick="revokeShare('${s.token}',${pid})">إيقاف</button></td></tr>`).join('')+`</tbody></table>`;
+}
+async function revokeShare(token,pid){if(!confirm('إيقاف؟'))return;
+await fetch(`/api/shares/${token}`,{method:'DELETE'});loadSharesList(pid);}
+async function loadComments(){
+const r=await fetch('/api/comments');const list=await r.json();
+const c=document.getElementById('comments-container');const b=document.getElementById('unread-badge');
+const u=list.filter(x=>!x.is_read).length;
+if(u>0){b.textContent=u;b.classList.remove('hidden')}else b.classList.add('hidden');
+if(!list.length){c.innerHTML='<p class="hint">لا تعليقات.</p>';return}
+c.innerHTML=list.map(x=>`<div class="comment-row ${x.is_read?'read':'unread'}">
+<div class="comment-head"><strong>${x.author_name}</strong><span class="comment-project">📁 ${x.project_name}</span><span class="comment-date">${x.created_at.slice(0,16).replace('T',' ')}</span>${!x.is_read?'<span class="badge new">جديد</span>':''}</div>
+${x.item_id?`<div class="comment-item">📌 ${x.item_id}</div>`:''}
+<div class="comment-body">${x.body}</div>
+<div class="comment-actions"><a href="/share/${x.share_token}" target="_blank">🔗 عرض</a>${!x.is_read?`<button class="small" onclick="markRead(${x.id})">✓</button>`:''}<button class="small danger" onclick="deleteComment(${x.id})">🗑️</button></div></div>`).join('');
+}
+async function markRead(id){await fetch(`/api/comments/${id}/read`,{method:'POST'});loadComments()}
+async function markAllRead(){if(!confirm('الكل مقروء؟'))return;
+await fetch('/api/comments/mark_all_read',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
+loadComments();}
+async function deleteComment(id){if(!confirm('حذف؟'))return;
+await fetch(`/api/comments/${id}`,{method:'DELETE'});loadComments();}
+async function refreshUnread(){try{const r=await fetch('/api/comments/unread_count');
+const d=await r.json();const b=document.getElementById('unread-badge');
+if(d.count>0){b.textContent=d.count;b.classList.remove('hidden')}else b.classList.add('hidden')}catch(e){}}
+document.addEventListener('DOMContentLoaded',()=>{
+if(document.getElementById('templates-grid'))loadTemplates();
+if(document.getElementById('comments-container')){loadComments();refreshUnread();setInterval(refreshUnread,30000)}
+});
+"""
+
+# ============================================================
+#  مسارات الملفات الثابتة والتشغيل
+# ============================================================
+@app.route("/static/style.css")
+def serve_css():
+    return app.response_class(CSS, mimetype="text/css")
+
+@app.route("/static/app.js")
+def serve_js():
+    return app.response_class(JS, mimetype="application/javascript")
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)), debug=True)
